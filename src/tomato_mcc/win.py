@@ -2,77 +2,72 @@ import importlib
 import logging
 import sys
 import time
-from datetime import datetime
-from datetime import timezone as tz
+from datetime import UTC, datetime
 from functools import wraps
 from types import ModuleType
-from typing import Any
 
 import pint
 import xarray as xr
-from tomato.driverinterface_2_1 import Attr, ModelDevice, ModelInterface
-from tomato.driverinterface_2_1.decorators import coerce_val
+from tomato.driverinterface_3_0 import Attr, ModelComponent, ModelInterface
 
 pint.set_application_registry(pint.UnitRegistry(autoconvert_offset_to_baseunit=True))
 logger = logging.getLogger(__name__)
 ul: ModuleType = None  # ty: ignore[invalid-assignment]
 enums: ModuleType = None  # ty: ignore[invalid-assignment]
 
-READ_DELAY = 0.01
+READ_DELAY = 0.05
 
 
 def read_delay(func):
     @wraps(func)
-    def wrapper(self: "Device", **kwargs):
+    def wrapper(self: "Component", **kwargs):
         if time.perf_counter() - self.last_action < READ_DELAY:
             time.sleep(READ_DELAY)
-        return func(self, **kwargs)
+        ret = func(self, **kwargs)
+        self.last_action = time.perf_counter()
+        return ret
 
     return wrapper
 
 
 class DriverInterface(ModelInterface):
-    idle_measurement_interval = 1.0
-
     def __init__(self, settings=None):
         super().__init__(settings)
-        if "dllpath" not in self.settings:
-            raise RuntimeError(
-                "Cannot instantiate tomato-mcc without supplying a 'dllpath'."
-            )
-
-        sys.path.append(self.settings["dllpath"])
+        sys.path.append(self.settings.dllpath)  # ty: ignore[missing-attribute]
         global ul
         ul = importlib.import_module("mcculw.ul")
         global enums
         enums = importlib.import_module("mcculw.enums")
 
-    def DeviceFactory(self, key, **kwargs):
-        return Device(self, key, **kwargs)
 
-
-class Device(ModelDevice):
+class Component(ModelComponent):
     board_num: int
     channel: int
     last_action: float
+    temperature: pint.Quantity
 
-    def __init__(self, driver: ModelInterface, key: tuple[str, str], **kwargs: dict):
-        self.board_num = int(key[0])
-        self.channel = int(key[1])
+    def __init__(
+        self,
+        driver: DriverInterface,
+        name: str,
+        address: str,
+        channel: str,
+        **kwargs: dict,
+    ):
+        self.board_num = int(address)
+        self.channel = int(channel)
         self.last_action = time.perf_counter()
-        super().__init__(driver, key, **kwargs)
-        tc_type = self.driver.settings.get("tc_type", {}).get(f"{self.channel}", "J")
-        par = getattr(enums.TcType, tc_type, enums.TcType.K)
-        if (
-            ul.get_config(
-                enums.InfoType.BOARDINFO,
-                self.board_num,
-                self.channel,
-                enums.BoardInfo.CHANTCTYPE,
-            )
-            != par
-        ):
-            logger.warning("setting TC type to '%s'", repr(par))
+        tc_type = self.driver.settings.tc_type.get(self.name, "J")  # ty: ignore[missing-attribute]
+        par = getattr(enums.TcType, tc_type)
+        c_par = ul.get_config(
+            enums.InfoType.BOARDINFO,
+            self.board_num,
+            self.channel,
+            enums.BoardInfo.CHANTCTYPE,
+        )
+        if c_par != par:
+            time.sleep(READ_DELAY)
+            logger.warning("%s: setting TC type to '%s'", self.name, repr(par))
             ul.set_config(
                 enums.InfoType.BOARDINFO,
                 self.board_num,
@@ -80,20 +75,22 @@ class Device(ModelDevice):
                 enums.BoardInfo.CHANTCTYPE,
                 par,
             )
+        super().__init__(driver, name, **kwargs)
+        self.task_list.put("measure")
 
-    @property
     @read_delay
-    def temperature(self) -> pint.Quantity:
-        try:
-            t = ul.t_in(
-                self.board_num,
-                self.channel,
-                enums.TempScale.CELSIUS,
-                options=enums.TInOptions.WAITFORNEWDATA,
-            )
-        except ul.ULError as e:
-            raise AttributeError(str(e)) from e
-        return pint.Quantity(t, "celsius")  # ty: ignore[invalid-return-type]
+    def _temperature(self) -> float:
+        temperature = ul.t_in(
+            self.board_num,
+            self.channel,
+            enums.TempScale.CELSIUS,
+            options=enums.TInOptions.WAITFORNEWDATA,
+        )
+        return float(temperature)
+
+    def action_idle(self) -> None:
+        temperature = self._temperature()
+        self.temperature = pint.Quantity(temperature, "celsius")
 
     def attrs(self, **kwargs: dict) -> dict[str, Attr]:
         attrs_dict = {
@@ -106,21 +103,13 @@ class Device(ModelDevice):
         return capabs
 
     def do_measure(self, **kwargs: dict) -> None:
-        coords = {"uts": (["uts"], [datetime.now(tz.utc).timestamp()])}
-        temperature = self.temperature
+        coords = {"uts": (["uts"], [datetime.now(UTC).timestamp()])}
+        temperature = self._temperature()
+        self.temperature = pint.Quantity(temperature, "celsius")
         data_vars = {
-            "temperature": (["uts"], [temperature.m], {"units": str(temperature.u)}),
+            "temperature": (["uts"], [temperature], {"units": "celsius"}),
         }
         self.last_data = xr.Dataset(
             data_vars=data_vars,
             coords=coords,
         )
-
-    def get_attr(self, attr: str, **kwargs: dict) -> pint.Quantity:
-        if attr not in self.attrs():
-            raise AttributeError(f"Unknown attr: {attr!r}")
-        return getattr(self, attr)
-
-    @coerce_val
-    def set_attr(self, attr: str, val: Any, **kwargs: dict) -> None:
-        pass
