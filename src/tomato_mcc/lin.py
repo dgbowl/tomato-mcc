@@ -63,6 +63,7 @@ class Component(ModelComponent):
         super().__init__(driver, name, **kwargs)
         self.task_list.put("measure")
 
+    @property
     @read_delay
     def _temperature(self) -> float:
         assert self.daq is not None
@@ -71,7 +72,7 @@ class Component(ModelComponent):
         return float(t)
 
     def action_idle(self) -> None:
-        temperature = self._temperature()
+        temperature = self._temperature
         self.temperature = pint.Quantity(temperature, "celsius")
 
     def attrs(self, **kwargs: dict) -> dict[str, Attr]:
@@ -86,7 +87,7 @@ class Component(ModelComponent):
 
     def do_measure(self, **kwargs: dict) -> None:
         coords = {"uts": (["uts"], [datetime.now(UTC).timestamp()])}
-        temperature = self._temperature()
+        temperature = self._temperature
         self.temperature = pint.Quantity(temperature, "celsius")
         data_vars = {
             "temperature": (["uts"], [temperature], {"units": "celsius"}),
