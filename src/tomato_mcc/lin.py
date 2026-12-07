@@ -1,15 +1,12 @@
 import logging
 import time
-from datetime import datetime
-from datetime import timezone as tz
+from datetime import UTC, datetime
 from functools import wraps
-from typing import Any, Union
 
 import pint
 import uldaq
 import xarray as xr
-from tomato.driverinterface_2_1 import Attr, ModelDevice, ModelInterface
-from tomato.driverinterface_2_1.decorators import coerce_val
+from tomato.driverinterface_3_0 import Attr, ModelComponent, ModelInterface
 
 pint.set_application_registry(pint.UnitRegistry(autoconvert_offset_to_baseunit=True))
 logger = logging.getLogger(__name__)
@@ -19,55 +16,63 @@ READ_DELAY = 0.05
 
 def read_delay(func):
     @wraps(func)
-    def wrapper(self: "Device", **kwargs):
+    def wrapper(self: "Component", **kwargs):
         if time.perf_counter() - self.last_action < READ_DELAY:
             time.sleep(READ_DELAY)
-        return func(self, **kwargs)
+        ret = func(self, **kwargs)
+        self.last_action = time.perf_counter()
+        return ret
 
     return wrapper
 
 
 class DriverInterface(ModelInterface):
-    idle_measurement_interval = 1.0
-
     def __init__(self, settings=None):
         super().__init__(settings)
 
-    def DeviceFactory(self, key, **kwargs):
-        return Device(self, key, **kwargs)
 
-
-class Device(ModelDevice):
+class Component(ModelComponent):
     board_num: int
     channel: int
     last_action: float
-    daq: Union[uldaq.DaqDevice, None] = None  # noqa: FA100
+    daq: uldaq.DaqDevice
+    temperature: pint.Quantity
 
-    def __init__(self, driver: DriverInterface, key: tuple[str, str], **kwargs: dict):
-        self.board_num = int(key[0])
-        self.channel = int(key[1])
+    def __init__(
+        self,
+        driver: DriverInterface,
+        name: str,
+        address: str,
+        channel: str,
+        **kwargs: dict,
+    ):
+        self.board_num = int(address)
+        self.channel = int(channel)
         self.last_action = time.perf_counter()
-        super().__init__(driver, key, **kwargs)
+        super().__init__(driver, name, **kwargs)
         devices = uldaq.get_daq_device_inventory(uldaq.InterfaceType.USB)
         self.daq = uldaq.DaqDevice(devices[self.board_num])
         self.daq.connect()
         cfg = self.daq.get_ai_device().get_config()
-        tc_type = self.driver.settings.get("tc_type", {}).get(f"{self.channel}", "J")
-        par = getattr(uldaq.TcType, tc_type, uldaq.TcType.K)
-        if cfg.get_chan_tc_type(self.channel) != par:
-            logger.info("setting TC type to '%s'", repr(par))
+        tc_type = self.driver.settings.tc_type.get(self.name, "J")  # ty: ignore[missing-attribute]
+        par = getattr(uldaq.TcType, tc_type)
+        c_par = cfg.get_chan_tc_type(self.channel)
+        if c_par != par:
+            logger.warning("%s: setting TC type to '%s'", self.name, repr(par))
             cfg.set_chan_tc_type(self.channel, par)
+        super().__init__(driver, name, **kwargs)
+        self.task_list.put("measure")
 
-    @property
     @read_delay
-    def temperature(self) -> pint.Quantity:
+    def _temperature(self) -> float:
         assert self.daq is not None
-        try:
-            ai = self.daq.get_ai_device()
-            t = ai.t_in(self.channel, uldaq.TempScale.CELSIUS)
-        except uldaq.ul_exception.ULException as e:
-            raise AttributeError(str(e)) from e
-        return pint.Quantity(t, "celsius")  # ty: ignore[invalid-return-type]
+        ai = self.daq.get_ai_device()
+        t = ai.t_in(self.channel, uldaq.TempScale.CELSIUS)
+        return float(t)
+
+    def action_idle(self) -> None:
+        temperature = self._temperature()
+        self.temperature = pint.Quantity(temperature, "celsius")
 
     def attrs(self, **kwargs: dict) -> dict[str, Attr]:
         attrs_dict = {
@@ -80,30 +85,20 @@ class Device(ModelDevice):
         return capabs
 
     def do_measure(self, **kwargs: dict) -> None:
-        coords = {"uts": (["uts"], [datetime.now(tz.utc).timestamp()])}
-        temperature = self.temperature
+        coords = {"uts": (["uts"], [datetime.now(UTC).timestamp()])}
+        temperature = self._temperature()
+        self.temperature = pint.Quantity(temperature, "celsius")
         data_vars = {
-            "temperature": (["uts"], [temperature.m], {"units": str(temperature.u)}),
+            "temperature": (["uts"], [temperature], {"units": "celsius"}),
         }
         self.last_data = xr.Dataset(
             data_vars=data_vars,
             coords=coords,
         )
 
-    def get_attr(self, attr: str, **kwargs: dict) -> pint.Quantity:
-        if attr not in self.attrs():
-            raise AttributeError(f"Unknown attr: {attr!r}")
-        return getattr(self, attr)
-
-    @coerce_val
-    def set_attr(self, attr: str, val: Any, **kwargs: dict) -> None:
-        pass
-
-    def reset(self, do_run: bool = True, **kwargs) -> None:
+    def quit(self, **kwargs) -> None:
+        super().quit()
         try:
-            if do_run is False and self.daq is not None:
-                self.daq.disconnect()
-                self.daq = None
+            self.daq.disconnect()
         except uldaq.ul_exception.ULException:
             pass
-        super().reset()
