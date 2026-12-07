@@ -5,24 +5,22 @@ import time
 from datetime import UTC, datetime
 from functools import wraps
 from types import ModuleType
-from typing import Literal
 
 import pint
 import xarray as xr
-from pydantic import Field
-from tomato.driverinterface_3_0 import Attr, ModelComponent, ModelInterface, Settings
+from tomato.driverinterface_3_0 import Attr, ModelComponent, ModelInterface
 
 pint.set_application_registry(pint.UnitRegistry(autoconvert_offset_to_baseunit=True))
 logger = logging.getLogger(__name__)
 ul: ModuleType = None  # ty: ignore[invalid-assignment]
 enums: ModuleType = None  # ty: ignore[invalid-assignment]
 
-READ_DELAY = 0.01
+READ_DELAY = 0.05
 
 
 def read_delay(func):
     @wraps(func)
-    def wrapper(self: "Device", **kwargs):
+    def wrapper(self: "Component", **kwargs):
         if time.perf_counter() - self.last_action < READ_DELAY:
             time.sleep(READ_DELAY)
         ret = func(self, **kwargs)
@@ -30,13 +28,6 @@ def read_delay(func):
         return ret
 
     return wrapper
-
-
-class Settings(Settings):
-    action_interval: float = 1.0
-    idle_measurement_interval: int | None = 10
-    dllpath: str
-    tc_type: dict["str", Literal["J", "K"]] = Field(..., default_factory=dict)
 
 
 class DriverInterface(ModelInterface):
@@ -49,7 +40,7 @@ class DriverInterface(ModelInterface):
         enums = importlib.import_module("mcculw.enums")
 
 
-class Device(ModelComponent):
+class Component(ModelComponent):
     board_num: int
     channel: int
     last_action: float
@@ -57,7 +48,7 @@ class Device(ModelComponent):
 
     def __init__(
         self,
-        driver: ModelInterface,
+        driver: DriverInterface,
         name: str,
         address: str,
         channel: str,
@@ -66,18 +57,16 @@ class Device(ModelComponent):
         self.board_num = int(address)
         self.channel = int(channel)
         self.last_action = time.perf_counter()
-        super().__init__(driver, name, **kwargs)
         tc_type = self.driver.settings.tc_type.get(self.name, "J")  # ty: ignore[missing-attribute]
         par = getattr(enums.TcType, tc_type)
-        if (
-            ul.get_config(
-                enums.InfoType.BOARDINFO,
-                self.board_num,
-                self.channel,
-                enums.BoardInfo.CHANTCTYPE,
-            )
-            != par
-        ):
+        c_par = ul.get_config(
+            enums.InfoType.BOARDINFO,
+            self.board_num,
+            self.channel,
+            enums.BoardInfo.CHANTCTYPE,
+        )
+        if c_par != par:
+            time.sleep(READ_DELAY)
             logger.warning("%s: setting TC type to '%s'", self.name, repr(par))
             ul.set_config(
                 enums.InfoType.BOARDINFO,
@@ -86,6 +75,18 @@ class Device(ModelComponent):
                 enums.BoardInfo.CHANTCTYPE,
                 par,
             )
+        super().__init__(driver, name, **kwargs)
+        self.task_list.put("measure")
+
+    @read_delay
+    def _temperature(self) -> float:
+        temperature = ul.t_in(
+            self.board_num,
+            self.channel,
+            enums.TempScale.CELSIUS,
+            options=enums.TInOptions.WAITFORNEWDATA,
+        )
+        return float(temperature)
 
     def action_idle(self) -> None:
         temperature = self._temperature()
@@ -112,13 +113,3 @@ class Device(ModelComponent):
             data_vars=data_vars,
             coords=coords,
         )
-
-    @read_delay
-    def _temperature(self) -> float:
-        temperature = ul.t_in(
-            self.board_num,
-            self.channel,
-            enums.TempScale.CELSIUS,
-            options=enums.TInOptions.WAITFORNEWDATA,
-        )
-        return float(temperature)
